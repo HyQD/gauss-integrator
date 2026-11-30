@@ -60,6 +60,9 @@ class GaussIntegrator(IntegratorBase):
             self.n = n
             self.y_prev = np.zeros(self.n)
             reset_func(self, n, has_jac)
+            # History-based predictors require a successfully completed
+            # previous step. A reset has no such history.
+            self._previous_dt = None
             self.success = 1
 
         return new_reset
@@ -174,7 +177,21 @@ class GaussIntegrator(IntegratorBase):
             dt = t1 - t0
             self.y = y0.copy()
 
-            Z0 = run_func(self, self.y, t0, dt)
+            # Predictors A and B assume known previous stage values,
+            # and predictor C extrapolates previous stage increments.
+            # At startup (or after a timestep change) those data are
+            # unavailable. Guess zero stage *increments*, so that
+            # the first RHS evaluations are at the actual starting
+            # state, not at the zero vector.
+            if (
+                self._previous_dt is None
+                or dt == 0.0
+                or not np.isclose(dt, self._previous_dt, rtol=1e-12, atol=0.0)
+            ):
+                self.Z.fill(0.0)
+                Z0 = np.zeros((self.n, self.s), dtype=self.y.dtype)
+            else:
+                Z0 = run_func(self, self.y, t0, dt)
 
             # Solve nonlinear equations
             Z_new, self.F = self.Z_solve(self.y, Z0, t0, dt)
@@ -183,8 +200,10 @@ class GaussIntegrator(IntegratorBase):
             self.Z[1:, :, :] = self.Z[:-1, :, :]
             self.Z[0, :, :] = np.array(Z_new)
 
-            # save previous vector
+            # Save the previous vector. Only a successful nonzero
+            # step supplies usable history for the next predictor.
             self.y_prev = self.y.copy()
+            self._previous_dt = dt if self.success and dt != 0.0 else None
 
             # Make a step using Gauss method
             for i in range(self.s):
@@ -304,7 +323,10 @@ def gauleg(n, np):
     mu0 = 2
 
     J = np.diag(beta, -1) + np.diag(alpha) + np.diag(beta, 1)
-    v, u = np.linalg.eig(J)
+    # J is real symmetric. Use the Hermitian eigensolver to obtain
+    # real quadrature nodes and weights, including with NumPy versions
+    # that return complex dtype from the general eigensolver.
+    v, u = np.linalg.eigh(J)
     j = np.argsort(v)
     w = mu0 * u[0, :] ** 2
     w = w[j]
